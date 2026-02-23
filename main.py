@@ -1,168 +1,112 @@
-from dotenv import load_dotenv 
-load_dotenv()
+from dotenv import load_dotenv
 import pandas as pd
 import numpy as np
-from xgboost import XGBRegressor
+from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error
-import seaborn as sns
+from pandas.tseries.offsets import BDay
 import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import seaborn as sns
+
+load_dotenv()
+
+# --- load data ---
+X = pd.read_csv(
+    "data/shreyanshdangi/gold-silver-price-vs-geopolitical-risk-19852025/versions/1/Gold-Silver-GeopoliticalRisk_HistoricalData.csv",
+    parse_dates=["DATE"], index_col="DATE"
+)
+
+# --- get info --- 
+X = X.sort_index()
+X.columns = X.columns.str.replace(" ", "_")
+print(X.index.min(), X.index.max())
+X.info()
+print(X.describe())
+print(X.tail())
 
 
-# load dataset, parse dates, inspect cols & data types.
-# confirm the date range (should be 2021/01/01 - 2026/01/30)
-X_full = pd.read_csv("data/vishardmehta/gold-price-forecasting-dataset/versions/1/gold_price_forecasting_dataset.csv", parse_dates=["date"],index_col="date")
-X_full.columns = X_full.columns.str.replace(" ", "_")
-print(X_full.index.min(), X_full.index.max())
-X_full.info()
-print(X_full.describe())
-total_missing = 0 + X_full.isna().sum()
-print(f"Total missing values \n\r{total_missing}")
-print(X_full.tail())
+#  forecast settings 
+horizon = 60  # 60 business days (~3 months)
+n_lags = 20   # number of lag features
 
-# Only numerical predictors were used to simplify the modeling pipeline.
-# shouldnt be necessary, but keep in place for updated dataset (may have errors)
-# drops any Nan's from close 
-X_full.dropna(axis=0, subset=['close'], inplace=True)
+#  step and lag helper functions 
+def make_lags(ts, lags, lead_time=1):
+    return pd.concat(
+        {f'lag_{i}': ts.shift(i) for i in range(lead_time, lags + lead_time)},
+        axis=1
+    )
 
-# set horizon for business week (5 rows) from X values, to predict future returns - some X values may be calculated from that days close (high level of leakage)
-# target log returns as the target to ensure scale invariance, additivity over time, more stable statistical behavior compared to raw prices or simple returns.
-horizon = 5
+def make_multistep_target(ts, steps):
+    return pd.concat(
+        {f'step_{i+1}': ts.shift(-i) for i in range(steps)},
+        axis=1
+    )
 
-# shift close by business week
-# convert to log returns
-y = np.log(X_full["close"].shift(-horizon)) - np.log(X_full["close"])
-y.name = "log_return_fwd"
-# remove target
-X = X_full.drop(['close'], axis=1)
+#  prepare features and multi-step target 
+y_multi = make_multistep_target(X['GOLD_PRICE'], steps=horizon).dropna()
+X_lags = make_lags(X['GOLD_PRICE'], lags=n_lags).fillna(0.0)
+X_lags, y_multi = X_lags.align(y_multi, join='inner', axis=0)
 
+#  TRAIN/TEST 
+split_idx = int(len(X_lags) * 0.8)
+X_train, X_test = X_lags.iloc[:split_idx], X_lags.iloc[split_idx:]
+y_train, y_test = y_multi.iloc[:split_idx], y_multi.iloc[split_idx:]
 
-print(type(X))
+#  fit 
+model = LinearRegression()
+model.fit(X_train, y_train)
 
-# --- TRAIN AND PREDICT ---
+#  predictions 
+y_fit = pd.DataFrame(model.predict(X_train), index=X_train.index, columns=y_multi.columns)
+y_pred = pd.DataFrame(model.predict(X_test), index=X_test.index, columns=y_multi.columns)
 
-
-# create 1 day, 1 week, 1 month lagging values
-# helps capture momentum
-lags = [1, 5, 20]
-lag_cols = [
-    "adj_close",
-    "daily_return",
-    "volatility_7",
-    "volatility_30",
-    "rsi",
-    "macd",
-    "macd_signal",
-    "ma_7",
-    "ma_30",
-    "ma_90",
-]
-
-X_lagged = X.copy()
-# add lagging indicator columns
-for col in lag_cols:
-    for l in lags:
-        X_lagged[f"{col}_lag{l}"] = X[col].shift(l)
-
-X_lagged["price_vs_ma30"] = X_lagged["adj_close"] / X_lagged["ma_30"] - 1
-
-X_lagged["high_vol"] = (
-    X_lagged["volatility_30"] > X_lagged["volatility_30"].rolling(60).median()
-).astype(int)
-
-X_lagged = X_lagged.shift(1)
-
-data = pd.concat([X_lagged, y], axis=1).dropna()
-
-X_final = data.drop(columns=["log_return_fwd"])
-y_final = data["log_return_fwd"]
-
-# split data in to training/testing ---- must use chronological time split here
-
-X_train = X_final.loc[:'2024-12-31']
-X_test  = X_final.loc['2025-01-01':]
-y_train = y_final.loc[:'2024-12-31']
-y_test  = y_final.loc['2025-01-01':]
+#  MAE 
+print(f"Train MAE: {mean_absolute_error(y_train, y_fit):.2f}")
+print(f"Test MAE: {mean_absolute_error(y_test, y_pred):.2f}")
 
 
+# train on all historical lags
+chain_model = LinearRegression()
+chain_model.fit(X_lags, y_multi)
 
-mae_scores = []
-# running three xgboost models with differing params
-xgboost_params = [
-    {},  # default params for a baseline XGBoost
-    {
-        "n_estimators": 100,
-        "max_depth": 2,
-        "learning_rate": 0.03
-    },
-    {
-        "n_estimators": 100,
-        "max_depth": 2,
-        "learning_rate": 0.03,
-        "subsample": 0.7,
-        "colsample_bytree": 0.7,
-        "reg_alpha": 1.0,
-        "reg_lambda": 10.0,
-        "objective": "reg:squarederror",
-        "random_state": 42
-    }
-]
+# recurs multi-step forecast
+last_lags = X_lags.iloc[[-1]].copy()
+horizon = y_multi.shape[1]
 
+# predictions for each step in a dataframe
+forecast_matrix = np.zeros((horizon, horizon))  
 
-mae_scores = []
-model_predictions = []
+current_lags = last_lags.copy()
 
-def run_models(params):
-    model = XGBRegressor(**params)
-    model.fit(X_train, y_train)
-    y_pred = model.predict(X_test)
-    mae_scores.append(mean_absolute_error(y_test, y_pred))
-    model_predictions.append(y_pred)
+for step in range(horizon):
+    pred = chain_model.predict(current_lags)[0]
+    forecast_matrix[step, :] = pred
+    # shift lags and append first step (next day)
+    new_lags = np.roll(current_lags.values[0], -1)
+    new_lags[-1] = pred[0]
+    current_lags.iloc[0] = new_lags
 
-# xgboost models
-for params in xgboost_params:
-    run_models(params)
-
-# baseline 
-mae_zero = mean_absolute_error(y_test, np.zeros_like(y_test))
-print(f"Zeros Like MAE: {mae_zero}")
-
-for i, mae in enumerate(mae_scores):
-    print(f"XGBoost model {i+1} MAE: {mae}")
-
-
-# --- VISUALIZE ---
-
-
-predicted_series = {}
-for i, y_pred in enumerate(model_predictions):
-    pred_dates = []
-    for d in y_test.index:
-        shifted = d + pd.Timedelta(days=horizon)
-        # find the index of the next available trading day
-        idx = X_full.index.searchsorted(shifted, side="left")
-        next_date = X_full.index[idx]
-        pred_dates.append(next_date)
-
-    # predicted price = actual close on the test date * exp(log return)
-    pred_close = X_full.loc[y_test.index, "close"].values * np.exp(y_pred)
-    predicted_series[f"XGB Model {i+1}"] = pd.Series(pred_close, index=pred_dates)
-    
+# onvert to df with proper dates
+future_dates = [X.index[-1] + BDay(i + 1) for i in range(horizon)]
+forecast_df = pd.DataFrame(forecast_matrix, columns=[f'Step_{i+1}' for i in range(horizon)])
+forecast_df.index = future_dates
 
 sns.set_theme(style="whitegrid")
-plt.figure(figsize=(14, 7))
+plt.figure(figsize=(14,6))
 
-# actual close values from dataset
-all_pred_dates = sorted(set().union(*[s.index for s in predicted_series.values()]))
-actual_close = X_full.loc[all_pred_dates, "close"]
-sns.lineplot(x=actual_close.index, y=actual_close.values, label="Actual Close", color="black", linewidth=2.5)
+# actual historical prices
+plt.plot(X['GOLD_PRICE'], color='black', linewidth=1.5, label="Actual Price")
 
-# predicted
-for name, series in predicted_series.items():
-    sns.lineplot(x=series.index, y=series.values, label=name, alpha=0.8)
+# 3-motnh forecast beyond last day
+future_dates = forecast_df.index
+plt.plot(future_dates, forecast_df.iloc[:,0], color='red', linestyle='--', linewidth=2, label="3-Month Forecast")
 
-plt.title(f"Actual vs XGBoost Predictions ({horizon}-Day Horizon)")
+# line at forecast start
+plt.axvline(X.index[-1], color='gray', linestyle=':', label="Forecast Start")
+
+plt.title("GOLD_PRICE: Historical and 3-Month Forecast")
 plt.xlabel("Date")
-plt.ylabel("Close Price")
+plt.ylabel("Price (USD)")
 plt.legend()
 plt.tight_layout()
 plt.show()
